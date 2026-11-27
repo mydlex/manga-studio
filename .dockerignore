@@ -1,5 +1,8 @@
 node_modules
 data
-dist
+rpi2b-deploy
+.screenshot-data
+docs
 .git
 *.log
+*.tsbuildinfo
