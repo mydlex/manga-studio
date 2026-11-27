@@ -1,0 +1,19 @@
+services:
+  manga-studio:
+    # Option 1 (Recommended on Raspberry Pi 2B): pull the prebuilt multi-arch image
+    # (supports linux/arm/v7, linux/arm64, and linux/amd64) published by GitHub Actions:
+    # image: ghcr.io/mydlex/manga-studio:latest
+
+    # Option 2: build locally (use Dockerfile.rpi2b on RPi 2B if dist/ is prebuilt on PC)
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: manga-studio
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    environment:
+      - PORT=3001
+      - DATA_DIR=/data
+    volumes:
+      - ./data:/data
