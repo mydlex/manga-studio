@@ -96,6 +96,9 @@ export const App: React.FC = () => {
   const [selectedVertexIndex, setSelectedVertexIndex] = useState<number | null>(null);
   const [selectedSfxCharIndex, setSelectedSfxCharIndex] = useState<number | null>(null);
   const [pendingPickClipIds, setPendingPickClipIds] = useState<string[] | null>(null);
+  const [clipboard, setClipboard] = useState<{ sourcePageId: string; items: CanvasItem[] } | null>(
+    null
+  );
 
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -321,6 +324,67 @@ export const App: React.FC = () => {
       if (newIds.length > 0) setSelectedItemIds(newIds);
     },
     [updateCurrentPage]
+  );
+
+  const copyItems = useCallback(
+    (ids: string[]) => {
+      if (!project || ids.length === 0) return;
+      const curPage = project.pages[currentPageIndex];
+      const idSet = new Set(ids);
+      const copied = curPage.items
+        .filter((it) => idSet.has(it.id))
+        .map((it) => JSON.parse(JSON.stringify(it)) as CanvasItem);
+      if (copied.length === 0) return;
+      setClipboard({ sourcePageId: curPage.id, items: copied });
+      setStatusMsg(
+        `Copied ${copied.length} item${copied.length > 1 ? 's' : ''} — press Ctrl+V on any page to paste`
+      );
+    },
+    [currentPageIndex, project]
+  );
+
+  const pasteItems = useCallback(
+    (atPoint?: Point) => {
+      if (!project || !clipboard || clipboard.items.length === 0) return;
+      const curPage = project.pages[currentPageIndex];
+      const samePage = clipboard.sourcePageId === curPage.id;
+      const validPanels = new Set(curPage.panels.map((p) => p.id));
+
+      // Compute center of copied group if pasting at a specific right-click point
+      let shiftX = samePage ? 30 : 0;
+      let shiftY = samePage ? 30 : 0;
+      if (atPoint) {
+        const avgX =
+          clipboard.items.reduce((sum, it) => sum + it.x, 0) / clipboard.items.length;
+        const avgY =
+          clipboard.items.reduce((sum, it) => sum + it.y, 0) / clipboard.items.length;
+        shiftX = Math.round(atPoint.x - avgX);
+        shiftY = Math.round(atPoint.y - avgY);
+      }
+
+      const newIds: string[] = [];
+      const pasted: CanvasItem[] = clipboard.items.map((orig) => {
+        const clone: CanvasItem = JSON.parse(JSON.stringify(orig));
+        const hasPanelOnTarget = Boolean(clone.panelId && validPanels.has(clone.panelId));
+        const nextId = uid(clone.type);
+        newIds.push(nextId);
+        return {
+          ...clone,
+          id: nextId,
+          x: Math.round(clone.x + shiftX),
+          y: Math.round(clone.y + shiftY),
+          panelId: hasPanelOnTarget ? clone.panelId : null,
+          clipToPanel: hasPanelOnTarget ? clone.clipToPanel : false,
+        };
+      });
+
+      updateCurrentPage((p) => ({ ...p, items: [...p.items, ...pasted] }), true);
+      setSelectedItemIds(newIds);
+      setSelectedPanelId(null);
+      setToolMode('select');
+      setStatusMsg(`Pasted ${pasted.length} item${pasted.length > 1 ? 's' : ''}`);
+    },
+    [clipboard, currentPageIndex, project, updateCurrentPage]
   );
 
   const alignItems = useCallback(
@@ -635,6 +699,16 @@ export const App: React.FC = () => {
         duplicateItems(selectedItemIds);
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && selectedItemIds.length > 0) {
+        e.preventDefault();
+        copyItems(selectedItemIds);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && clipboard && clipboard.items.length > 0) {
+        e.preventDefault();
+        pasteItems();
+        return;
+      }
       if (e.key === 'Delete' || e.key === 'Backspace') {
         if (selectedItemIds.length > 0) {
           e.preventDefault();
@@ -675,6 +749,8 @@ export const App: React.FC = () => {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    clipboard,
+    copyItems,
     deleteItems,
     deletePanel,
     deleteSelectedVertex,
@@ -682,6 +758,7 @@ export const App: React.FC = () => {
     handleRedo,
     handleSave,
     handleUndo,
+    pasteItems,
     selectedItemIds,
     selectedPanelId,
     selectedVertexIndex,
@@ -1400,6 +1477,10 @@ export const App: React.FC = () => {
               textInputRef.current?.select();
             }, 20);
           }}
+          hasClipboard={Boolean(clipboard && clipboard.items.length > 0)}
+          clipboardCount={clipboard?.items.length || 0}
+          onContextCopyItems={copyItems}
+          onContextPasteItems={(pt) => pasteItems(pt)}
           onContextDuplicateItems={duplicateItems}
           onContextDeleteItems={deleteItems}
           onContextReorderItem={(id, dir) => reorderItem(id, dir)}

@@ -51,7 +51,11 @@ interface LinkedEdge {
 interface ContextMenuState {
   x: number;
   y: number;
-  target: { kind: 'item'; item: CanvasItem } | { kind: 'panel'; panel: Panel };
+  pagePt: Point;
+  target:
+    | { kind: 'item'; item: CanvasItem }
+    | { kind: 'panel'; panel: Panel }
+    | { kind: 'canvas' };
 }
 
 interface MangaCanvasProps {
@@ -78,6 +82,10 @@ interface MangaCanvasProps {
   onDropImages: (files: File[], targetPanelId: string | null, dropPoint: Point) => void;
   onDropPreset: (payload: PresetDragPayload, dropPoint: Point) => void;
   onRequestInlineEdit: (item: CanvasItem) => void;
+  hasClipboard: boolean;
+  clipboardCount: number;
+  onContextCopyItems: (ids: string[]) => void;
+  onContextPasteItems: (atPoint: Point) => void;
   onContextDuplicateItems: (ids: string[]) => void;
   onContextDeleteItems: (ids: string[]) => void;
   onContextReorderItem: (id: string, dir: 'front' | 'back') => void;
@@ -311,6 +319,10 @@ export const MangaCanvas: React.FC<MangaCanvasProps> = ({
   onDropImages,
   onDropPreset,
   onRequestInlineEdit,
+  hasClipboard,
+  clipboardCount,
+  onContextCopyItems,
+  onContextPasteItems,
   onContextDuplicateItems,
   onContextDeleteItems,
   onContextReorderItem,
@@ -519,7 +531,7 @@ export const MangaCanvas: React.FC<MangaCanvasProps> = ({
         onSelectItems([hitItem.id]);
         onSelectPanel(null);
       }
-      setContextMenu({ x: e.clientX, y: e.clientY, target: { kind: 'item', item: hitItem } });
+      setContextMenu({ x: e.clientX, y: e.clientY, pagePt: pt, target: { kind: 'item', item: hitItem } });
       return;
     }
 
@@ -527,7 +539,12 @@ export const MangaCanvas: React.FC<MangaCanvasProps> = ({
     if (hitPanel) {
       onSelectPanel(hitPanel.id);
       onSelectItems([]);
-      setContextMenu({ x: e.clientX, y: e.clientY, target: { kind: 'panel', panel: hitPanel } });
+      setContextMenu({ x: e.clientX, y: e.clientY, pagePt: pt, target: { kind: 'panel', panel: hitPanel } });
+      return;
+    }
+
+    if (hasClipboard) {
+      setContextMenu({ x: e.clientX, y: e.clientY, pagePt: pt, target: { kind: 'canvas' } });
       return;
     }
 
@@ -2150,6 +2167,24 @@ export const MangaCanvas: React.FC<MangaCanvasProps> = ({
                 </div>
                 <button
                   onClick={() => {
+                    onContextCopyItems(ids);
+                    setContextMenu(null);
+                  }}
+                >
+                  Copy (Ctrl+C)
+                </button>
+                {hasClipboard && (
+                  <button
+                    onClick={() => {
+                      onContextPasteItems(contextMenu.pagePt);
+                      setContextMenu(null);
+                    }}
+                  >
+                    Paste {clipboardCount} Item{clipboardCount > 1 ? 's' : ''} Here (Ctrl+V)
+                  </button>
+                )}
+                <button
+                  onClick={() => {
                     onContextDuplicateItems(ids);
                     setContextMenu(null);
                   }}
@@ -2231,6 +2266,19 @@ export const MangaCanvas: React.FC<MangaCanvasProps> = ({
             return (
               <>
                 <div className="context-menu-title">{pan.name}</div>
+                {hasClipboard && (
+                  <>
+                    <button
+                      onClick={() => {
+                        onContextPasteItems(contextMenu.pagePt);
+                        setContextMenu(null);
+                      }}
+                    >
+                      Paste {clipboardCount} Item{clipboardCount > 1 ? 's' : ''} Here (Ctrl+V)
+                    </button>
+                    <div className="context-menu-sep" />
+                  </>
+                )}
                 <button
                   onClick={() => {
                     onContextReorderPanel(pan.id, 1);
@@ -2260,6 +2308,20 @@ export const MangaCanvas: React.FC<MangaCanvasProps> = ({
               </>
             );
           })()}
+
+          {contextMenu.target.kind === 'canvas' && hasClipboard && (
+            <>
+              <div className="context-menu-title">Clipboard</div>
+              <button
+                onClick={() => {
+                  onContextPasteItems(contextMenu.pagePt);
+                  setContextMenu(null);
+                }}
+              >
+                Paste {clipboardCount} Item{clipboardCount > 1 ? 's' : ''} Here (Ctrl+V)
+              </button>
+            </>
+          )}
         </div>
       )}
 

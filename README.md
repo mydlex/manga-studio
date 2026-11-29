@@ -157,6 +157,7 @@ Point your Cloudflare Tunnel / reverse proxy to `http://localhost:3001`.
 | Quick-edit bubble / text / SFX | **Double-Click** on canvas |
 | Nudge selected item(s) | **Arrow Keys** (`Shift + Arrow` for larger step) |
 | Undo / Redo | `Ctrl+Z` / `Ctrl+Y` (or `Ctrl+Shift+Z`) |
+| Copy / Paste across pages | `Ctrl+C` / `Ctrl+V` (or Right-Click → Copy / Paste Here) |
 | Duplicate / Delete / Save | `Ctrl+D` / `Del` / `Ctrl+S` |
 
 ---
