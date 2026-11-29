@@ -1,6 +1,8 @@
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import { createReadStream, createWriteStream, existsSync } from 'node:fs';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -24,9 +26,9 @@ const AUTH_SECRET_KEY = AUTH_ENABLED
   ? crypto.createHash('sha256').update(`manga-studio-session-v1:${APP_PASSWORD}`).digest()
   : null;
 
-const MAX_JSON_BYTES = 25 * 1024 * 1024;
-const MAX_UPLOAD_BYTES = 60 * 1024 * 1024;
-const MAX_BACKUP_BYTES = 250 * 1024 * 1024;
+const MAX_JSON_BYTES = 50 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+const MAX_BACKUP_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB (streamed directly to disk)
 
 // Simple in-memory login rate limiter (10 failed attempts / 10 min per IP)
 const failedLogins = new Map();
@@ -171,26 +173,20 @@ async function readBodyBuffer(req, maxBytes) {
 
 async function streamRequestToFile(req, destPath, maxBytes) {
   let total = 0;
-  const ws = createWriteStream(destPath);
-  try {
-    for await (const chunk of req) {
+  const limiter = new Transform({
+    transform(chunk, _enc, cb) {
       total += chunk.length;
       if (total > maxBytes) {
-        throw new Error('PAYLOAD_TOO_LARGE');
+        cb(new Error('PAYLOAD_TOO_LARGE'));
+      } else {
+        cb(null, chunk);
       }
-      if (!ws.write(chunk)) {
-        await new Promise((resolve, reject) => {
-          ws.once('drain', resolve);
-          ws.once('error', reject);
-        });
-      }
-    }
-    await new Promise((resolve, reject) => {
-      ws.end(resolve);
-      ws.once('error', reject);
-    });
+    },
+  });
+  const ws = createWriteStream(destPath);
+  try {
+    await pipeline(req, limiter, ws);
   } catch (err) {
-    ws.destroy();
     await fs.rm(destPath, { force: true }).catch(() => {});
     throw err;
   }
@@ -666,6 +662,9 @@ const server = http.createServer(async (req, res) => {
     }
   }
 });
+
+// Allow long-running streaming backup uploads/downloads on slow connections
+server.requestTimeout = 0;
 
 await ensureDirs();
 server.listen(PORT, HOST, () => {
