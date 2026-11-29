@@ -1239,3 +1239,16 @@ button:disabled {
   position: absolute;
   right: 4px;
 }
+
+@keyframes ms-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin {
+  animation: ms-spin 0.8s linear infinite;
+}

@@ -10,6 +10,7 @@ import {
   LogOut,
   MousePointer2,
   Redo2,
+  RefreshCw,
   Ruler,
   Save,
   Scissors,
@@ -102,6 +103,7 @@ export const App: React.FC = () => {
 
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string>('Ready');
   const [conflictInfo, setConflictInfo] = useState<{ serverVersion: number } | null>(null);
 
@@ -138,9 +140,13 @@ export const App: React.FC = () => {
     syncHistoryButtons();
   };
 
-  const applyLoadedProject = useCallback(async (proj: Project) => {
+  const applyLoadedProject = useCallback(async (proj: Project, preservePageIndex?: number) => {
     setProject(proj);
-    setCurrentPageIndex(0);
+    setCurrentPageIndex(
+      preservePageIndex !== undefined
+        ? Math.max(0, Math.min(preservePageIndex, Math.max(0, proj.pages.length - 1)))
+        : 0
+    );
     setSelectedItemIds([]);
     setSelectedPanelId(null);
     setSelectedVertexIndex(null);
@@ -153,6 +159,23 @@ export const App: React.FC = () => {
       registerCustomFontInBrowser(f);
     }
   }, []);
+
+  const handleReloadFromServer = useCallback(async () => {
+    if (!project || reloading) return;
+    if (dirty && !window.confirm('You have unsaved changes. Reload latest version from server and discard local edits?')) {
+      return;
+    }
+    setReloading(true);
+    try {
+      const fresh = await api.loadProject(project.id);
+      await applyLoadedProject(fresh, currentPageIndex);
+      setStatusMsg(`Reloaded v${fresh.version} from server`);
+    } catch {
+      setStatusMsg('Reload failed — check server connection');
+    } finally {
+      setReloading(false);
+    }
+  }, [applyLoadedProject, currentPageIndex, dirty, project, reloading]);
 
   const loadInitialProjects = useCallback(async () => {
     try {
@@ -1227,6 +1250,14 @@ export const App: React.FC = () => {
             title="Save to disk (Ctrl+S)"
           >
             <Save size={15} /> {saving ? 'Saving...' : dirty ? 'Save*' : 'Saved'}
+          </button>
+          <button
+            className="icon-btn"
+            disabled={reloading}
+            onClick={handleReloadFromServer}
+            title="Reload latest version from server (pulls edits made by MCP AI or teammate)"
+          >
+            <RefreshCw size={15} className={reloading ? 'spin' : ''} />
           </button>
         </div>
 

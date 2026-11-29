@@ -139,6 +139,47 @@ Point your Cloudflare Tunnel / reverse proxy to `http://localhost:3001`.
 
 ---
 
+## AI-Assisted Comic Layout via MCP Server
+
+Manga Studio includes a built-in **Model Context Protocol (MCP)** server (`mcp/index.mjs`) so agentic AI assistants (Antigravity, Claude Desktop, Cursor, etc.) can read your rough comic sketch + dialogue script, visually browse your local sprite/background folders via auto-generated **thumbnail contact sheets**, and lay out panels, clipped images, and speech bubbles directly onto your local PC or remote Raspberry Pi 2B Manga Studio server!
+
+### 1. Install MCP Dependencies (on your PC)
+```bash
+cd mcp
+npm install
+```
+
+### 2. Configure Your AI Client (`mcp_config.json`)
+Add to `~/.gemini/config/mcp_config.json` (Antigravity) or your MCP client config:
+```json
+{
+  "mcpServers": {
+    "manga-studio": {
+      "command": "node",
+      "args": ["x:/Projects/manga-studio/mcp/index.mjs"],
+      "env": {
+        "MANGA_STUDIO_URL": "https://comic.yourdomain.com",
+        "MANGA_STUDIO_PASSWORD": "your-app-password"
+      }
+    }
+  }
+}
+```
+*(For local PC usage, set `MANGA_STUDIO_URL` to `http://127.0.0.1:3001` and leave `MANGA_STUDIO_PASSWORD` empty.)*
+
+### 3. Available MCP Tools
+- `list_projects` / `get_project` / `get_page` / `ensure_pages`
+- `browse_local_images` — generates a labeled 4×4 thumbnail contact sheet JPEG + path manifest so the AI can visually pick the right background & character expression for each sketched panel
+- `set_page_panels` — builds clean A4 row/column/slanted panel layouts respecting your exact margins & gutters
+- `place_image_in_panel` — uploads local PNG/JPG sprites & backgrounds with exact aspect-ratio framing (`cover`, `contain`, `character-bottom`, `character-left`, `character-right`)
+- `add_speech_bubble` / `add_free_text` — auto-sized English bubbles with directional tails
+- `batch_layout_page` — lays out an entire page (panels + images + bubbles) in a single atomic save
+- `update_item` / `delete_item` — surgical tweaks
+
+After the AI finishes drafting a page, click the **Reload** icon (↻) next to Save in Manga Studio's top bar to pull the changes immediately and add your final framing, manpu, and SFX!
+
+---
+
 ## Keyboard Shortcuts & Canvas Controls
 
 | Action | Shortcut / Control |
