@@ -1,10 +1,10 @@
 import http from 'node:http';
 import fs from 'node:fs/promises';
-import { createReadStream, existsSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { createZipBuffer, parseZipBuffer } from './zip.mjs';
+import { extractZipFromFile, streamZipToResponse } from './zip.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -169,6 +169,33 @@ async function readBodyBuffer(req, maxBytes) {
   return Buffer.concat(chunks);
 }
 
+async function streamRequestToFile(req, destPath, maxBytes) {
+  let total = 0;
+  const ws = createWriteStream(destPath);
+  try {
+    for await (const chunk of req) {
+      total += chunk.length;
+      if (total > maxBytes) {
+        throw new Error('PAYLOAD_TOO_LARGE');
+      }
+      if (!ws.write(chunk)) {
+        await new Promise((resolve, reject) => {
+          ws.once('drain', resolve);
+          ws.once('error', reject);
+        });
+      }
+    }
+    await new Promise((resolve, reject) => {
+      ws.end(resolve);
+      ws.once('error', reject);
+    });
+  } catch (err) {
+    ws.destroy();
+    await fs.rm(destPath, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
 async function ensureDirs() {
   await fs.mkdir(PROJECTS_DIR, { recursive: true });
 }
@@ -307,68 +334,80 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 201, project);
   }
 
-  // POST /api/projects/import-backup — restore a .manga.zip bundle into a fresh project
+  // POST /api/projects/import-backup — stream .manga.zip to disk & restore one entry at a time (low RAM!)
   if (pathname === '/api/projects/import-backup' && method === 'POST') {
-    const buf = await readBodyBuffer(req, MAX_BACKUP_BYTES);
-    let entries;
-    try {
-      entries = parseZipBuffer(buf);
-    } catch {
-      return sendJson(res, 400, { error: 'Invalid or corrupted .manga.zip backup file' });
-    }
-
-    const jsonEntry = entries.find((e) => e.name === 'project.json' || e.name.endsWith('/project.json'));
-    if (!jsonEntry) {
-      return sendJson(res, 400, { error: 'Backup ZIP does not contain project.json' });
-    }
-
-    let parsed;
-    try {
-      parsed = JSON.parse(jsonEntry.data.toString('utf-8'));
-    } catch {
-      return sendJson(res, 400, { error: 'Invalid project.json inside backup' });
-    }
-
-    const oldId = typeof parsed.id === 'string' ? parsed.id : '';
+    await ensureDirs();
+    const tmpZip = path.join(
+      DATA_DIR,
+      `.tmp-import-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.zip`
+    );
     const newId = `proj-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     const dir = projectPath(newId);
     const assetsDir = path.join(dir, 'assets');
     const fontsDir = path.join(dir, 'fonts');
-    await fs.mkdir(assetsDir, { recursive: true });
-    await fs.mkdir(fontsDir, { recursive: true });
 
-    // Extract assets/ and fonts/
-    for (const entry of entries) {
-      const normalized = entry.name.replace(/^[^/]+\/(?=(assets|fonts)\/)/, '');
-      if (normalized.startsWith('assets/')) {
-        const fname = normalized.slice('assets/'.length);
-        if (isSafeSegment(fname)) {
-          await fs.writeFile(path.join(assetsDir, fname), entry.data);
-        }
-      } else if (normalized.startsWith('fonts/')) {
-        const fname = normalized.slice('fonts/'.length);
-        if (isSafeSegment(fname)) {
-          await fs.writeFile(path.join(fontsDir, fname), entry.data);
-        }
+    try {
+      await streamRequestToFile(req, tmpZip, MAX_BACKUP_BYTES);
+      await fs.mkdir(assetsDir, { recursive: true });
+      await fs.mkdir(fontsDir, { recursive: true });
+
+      let projectJsonText = null;
+      try {
+        await extractZipFromFile(tmpZip, async (entryName, data) => {
+          if (entryName === 'project.json' || entryName.endsWith('/project.json')) {
+            projectJsonText = data.toString('utf-8');
+            return;
+          }
+          const normalized = entryName.replace(/^[^/]+\/(?=(assets|fonts)\/)/, '');
+          if (normalized.startsWith('assets/')) {
+            const fname = normalized.slice('assets/'.length);
+            if (isSafeSegment(fname)) {
+              await fs.writeFile(path.join(assetsDir, fname), data);
+            }
+          } else if (normalized.startsWith('fonts/')) {
+            const fname = normalized.slice('fonts/'.length);
+            if (isSafeSegment(fname)) {
+              await fs.writeFile(path.join(fontsDir, fname), data);
+            }
+          }
+        });
+      } catch {
+        await fs.rm(dir, { recursive: true, force: true });
+        return sendJson(res, 400, { error: 'Invalid or corrupted .manga.zip backup file' });
       }
-    }
 
-    // Rewrite any old project asset/font URLs to the new project ID
-    let rewritten = parsed;
-    if (oldId) {
-      const oldPrefix = `/api/projects/${oldId}/`;
-      const newPrefix = `/api/projects/${newId}/`;
-      rewritten = JSON.parse(JSON.stringify(parsed).split(oldPrefix).join(newPrefix));
-    }
+      if (!projectJsonText) {
+        await fs.rm(dir, { recursive: true, force: true });
+        return sendJson(res, 400, { error: 'Backup ZIP does not contain project.json' });
+      }
 
-    const restored = {
-      ...rewritten,
-      id: newId,
-      version: 1,
-      updatedAt: new Date().toISOString(),
-    };
-    await fs.writeFile(path.join(dir, 'project.json'), JSON.stringify(restored, null, 2), 'utf-8');
-    return sendJson(res, 201, restored);
+      let parsed;
+      try {
+        parsed = JSON.parse(projectJsonText);
+      } catch {
+        await fs.rm(dir, { recursive: true, force: true });
+        return sendJson(res, 400, { error: 'Invalid project.json inside backup' });
+      }
+
+      const oldId = typeof parsed.id === 'string' ? parsed.id : '';
+      let rewritten = parsed;
+      if (oldId) {
+        const oldPrefix = `/api/projects/${oldId}/`;
+        const newPrefix = `/api/projects/${newId}/`;
+        rewritten = JSON.parse(JSON.stringify(parsed).split(oldPrefix).join(newPrefix));
+      }
+
+      const restored = {
+        ...rewritten,
+        id: newId,
+        version: 1,
+        updatedAt: new Date().toISOString(),
+      };
+      await fs.writeFile(path.join(dir, 'project.json'), JSON.stringify(restored, null, 2), 'utf-8');
+      return sendJson(res, 201, restored);
+    } finally {
+      await fs.rm(tmpZip, { force: true }).catch(() => {});
+    }
   }
 
   // Match /api/projects/:id...
@@ -435,24 +474,18 @@ async function handleApi(req, res, urlObj) {
       }
     }
 
-    // GET /api/projects/:id/backup — download full .manga.zip (project.json + assets + fonts)
+    // GET /api/projects/:id/backup — stream full .manga.zip one file at a time (low RAM on RPi 2B!)
     if (parts[3] === 'backup' && parts.length === 4 && method === 'GET') {
-      let projectRaw;
+      let projectName = id;
       try {
-        projectRaw = await fs.readFile(jsonFile);
+        const rawText = await fs.readFile(jsonFile, 'utf-8');
+        const parsed = JSON.parse(rawText);
+        if (parsed.name) projectName = parsed.name;
       } catch {
         return sendJson(res, 404, { error: 'Project not found' });
       }
 
-      let projectName = id;
-      try {
-        const parsed = JSON.parse(projectRaw.toString('utf-8'));
-        if (parsed.name) projectName = parsed.name;
-      } catch {
-        // fallback to id
-      }
-
-      const zipEntries = [{ name: 'project.json', data: projectRaw }];
+      const fileEntries = [{ name: 'project.json', filePath: jsonFile }];
       for (const sub of ['assets', 'fonts']) {
         const subDir = path.join(dir, sub);
         try {
@@ -462,15 +495,13 @@ async function handleApi(req, res, urlObj) {
             const full = path.join(subDir, fname);
             const stat = await fs.stat(full);
             if (!stat.isFile()) continue;
-            const data = await fs.readFile(full);
-            zipEntries.push({ name: `${sub}/${fname}`, data });
+            fileEntries.push({ name: `${sub}/${fname}`, filePath: full });
           }
         } catch {
           // ignore missing subdir
         }
       }
 
-      const zipBuf = createZipBuffer(zipEntries);
       const safeName =
         String(projectName)
           .replace(/[^a-zA-Z0-9._-]+/g, '_')
@@ -479,11 +510,10 @@ async function handleApi(req, res, urlObj) {
 
       res.writeHead(200, {
         'Content-Type': 'application/zip',
-        'Content-Length': zipBuf.length,
         'Content-Disposition': `attachment; filename="${safeName}.manga.zip"`,
         'Cache-Control': 'no-store',
       });
-      res.end(zipBuf);
+      await streamZipToResponse(res, fileEntries);
       return;
     }
 
