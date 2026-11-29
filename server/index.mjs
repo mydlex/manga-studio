@@ -4,6 +4,7 @@ import { createReadStream, existsSync } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { createZipBuffer, parseZipBuffer } from './zip.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,8 +15,23 @@ const PROJECTS_DIR = path.join(DATA_DIR, 'projects');
 const PORT = Number(process.env.PORT || 3001);
 const HOST = process.env.HOST || '0.0.0.0';
 
+// Optional password lock (set APP_PASSWORD env var in Docker to protect public hosting)
+const APP_PASSWORD = (process.env.APP_PASSWORD || '').trim();
+const AUTH_ENABLED = APP_PASSWORD.length > 0;
+const SESSION_COOKIE_NAME = 'ms_session';
+const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60; // 30 days
+const AUTH_SECRET_KEY = AUTH_ENABLED
+  ? crypto.createHash('sha256').update(`manga-studio-session-v1:${APP_PASSWORD}`).digest()
+  : null;
+
 const MAX_JSON_BYTES = 25 * 1024 * 1024;
 const MAX_UPLOAD_BYTES = 60 * 1024 * 1024;
+const MAX_BACKUP_BYTES = 250 * 1024 * 1024;
+
+// Simple in-memory login rate limiter (10 failed attempts / 10 min per IP)
+const failedLogins = new Map();
+const RATE_WINDOW_MS = 10 * 60 * 1000;
+const RATE_MAX_ATTEMPTS = 10;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -40,13 +56,104 @@ function isSafeSegment(seg) {
   return typeof seg === 'string' && /^[a-zA-Z0-9._-]+$/.test(seg) && !seg.includes('..');
 }
 
-function sendJson(res, status, data) {
+function sendJson(res, status, data, extraHeaders = {}) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
+    ...extraHeaders,
   });
   res.end(body);
+}
+
+function parseCookies(req) {
+  const header = req.headers.cookie || '';
+  const out = {};
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function signSessionToken(expiresMs) {
+  const payload = String(expiresMs);
+  const sig = crypto.createHmac('sha256', AUTH_SECRET_KEY).update(payload).digest('hex');
+  return `${payload}.${sig}`;
+}
+
+function verifySessionToken(token) {
+  if (!AUTH_ENABLED || !token || typeof token !== 'string') return false;
+  const dot = token.indexOf('.');
+  if (dot === -1) return false;
+  const payload = token.slice(0, dot);
+  const sigHex = token.slice(dot + 1);
+  const expiresMs = Number(payload);
+  if (!Number.isFinite(expiresMs) || expiresMs < Date.now()) return false;
+
+  const expectedHex = crypto.createHmac('sha256', AUTH_SECRET_KEY).update(payload).digest('hex');
+  const a = Buffer.from(sigHex, 'utf-8');
+  const b = Buffer.from(expectedHex, 'utf-8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function isAuthenticated(req) {
+  if (!AUTH_ENABLED) return true;
+  const cookies = parseCookies(req);
+  return verifySessionToken(cookies[SESSION_COOKIE_NAME]);
+}
+
+function checkPasswordMatch(candidate) {
+  if (typeof candidate !== 'string') return false;
+  const a = crypto.createHash('sha256').update(candidate).digest();
+  const b = crypto.createHash('sha256').update(APP_PASSWORD).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function getClientIp(req) {
+  const fwd = req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function isRateLimited(ip) {
+  const now = Date.now();
+  const rec = failedLogins.get(ip);
+  if (!rec) return false;
+  if (now - rec.firstAt > RATE_WINDOW_MS) {
+    failedLogins.delete(ip);
+    return false;
+  }
+  return rec.count >= RATE_MAX_ATTEMPTS;
+}
+
+function recordFailedLogin(ip) {
+  const now = Date.now();
+  const rec = failedLogins.get(ip);
+  if (!rec || now - rec.firstAt > RATE_WINDOW_MS) {
+    failedLogins.set(ip, { count: 1, firstAt: now });
+  } else {
+    rec.count += 1;
+  }
+}
+
+function buildCookieHeader(req, value, maxAgeSec) {
+  const isHttps =
+    req.headers['x-forwarded-proto'] === 'https' ||
+    Boolean(req.headers['cf-visitor'] && String(req.headers['cf-visitor']).includes('https'));
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(value)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isHttps) parts.push('Secure');
+  return parts.join('; ');
 }
 
 async function readBodyBuffer(req, maxBytes) {
@@ -118,7 +225,59 @@ async function handleApi(req, res, urlObj) {
   const method = req.method || 'GET';
 
   if (pathname === '/api/health' && method === 'GET') {
-    return sendJson(res, 200, { ok: true, dataDir: DATA_DIR });
+    return sendJson(res, 200, { ok: true, dataDir: DATA_DIR, authRequired: AUTH_ENABLED });
+  }
+
+  // === Auth Endpoints ===
+  if (pathname === '/api/auth/status' && method === 'GET') {
+    return sendJson(res, 200, {
+      authRequired: AUTH_ENABLED,
+      authenticated: isAuthenticated(req),
+    });
+  }
+
+  if (pathname === '/api/auth/login' && method === 'POST') {
+    if (!AUTH_ENABLED) {
+      return sendJson(res, 200, { ok: true, authRequired: false });
+    }
+    const ip = getClientIp(req);
+    if (isRateLimited(ip)) {
+      return sendJson(res, 429, { error: 'Too many failed attempts. Please wait 10 minutes.' });
+    }
+    const buf = await readBodyBuffer(req, 8192);
+    let body = {};
+    try {
+      body = JSON.parse(buf.toString('utf-8'));
+    } catch {
+      return sendJson(res, 400, { error: 'Invalid JSON' });
+    }
+    if (!checkPasswordMatch(body.password)) {
+      recordFailedLogin(ip);
+      return sendJson(res, 401, { error: 'Incorrect password' });
+    }
+    failedLogins.delete(ip);
+    const expiresMs = Date.now() + SESSION_MAX_AGE_SEC * 1000;
+    const token = signSessionToken(expiresMs);
+    return sendJson(
+      res,
+      200,
+      { ok: true, authenticated: true },
+      { 'Set-Cookie': buildCookieHeader(req, token, SESSION_MAX_AGE_SEC) }
+    );
+  }
+
+  if (pathname === '/api/auth/logout' && method === 'POST') {
+    return sendJson(
+      res,
+      200,
+      { ok: true },
+      { 'Set-Cookie': buildCookieHeader(req, '', 0) }
+    );
+  }
+
+  // Enforce authentication for all other /api/* endpoints when APP_PASSWORD is set
+  if (!isAuthenticated(req)) {
+    return sendJson(res, 401, { error: 'Unauthorized' });
   }
 
   // GET /api/projects
@@ -131,7 +290,9 @@ async function handleApi(req, res, urlObj) {
   if (pathname === '/api/projects' && method === 'POST') {
     const buf = await readBodyBuffer(req, MAX_JSON_BYTES);
     const payload = JSON.parse(buf.toString('utf-8'));
-    const id = isSafeSegment(payload.id) ? payload.id : `proj-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    const id = isSafeSegment(payload.id)
+      ? payload.id
+      : `proj-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     const dir = projectPath(id);
     await fs.mkdir(path.join(dir, 'assets'), { recursive: true });
     await fs.mkdir(path.join(dir, 'fonts'), { recursive: true });
@@ -144,6 +305,70 @@ async function handleApi(req, res, urlObj) {
     };
     await fs.writeFile(path.join(dir, 'project.json'), JSON.stringify(project, null, 2), 'utf-8');
     return sendJson(res, 201, project);
+  }
+
+  // POST /api/projects/import-backup — restore a .manga.zip bundle into a fresh project
+  if (pathname === '/api/projects/import-backup' && method === 'POST') {
+    const buf = await readBodyBuffer(req, MAX_BACKUP_BYTES);
+    let entries;
+    try {
+      entries = parseZipBuffer(buf);
+    } catch {
+      return sendJson(res, 400, { error: 'Invalid or corrupted .manga.zip backup file' });
+    }
+
+    const jsonEntry = entries.find((e) => e.name === 'project.json' || e.name.endsWith('/project.json'));
+    if (!jsonEntry) {
+      return sendJson(res, 400, { error: 'Backup ZIP does not contain project.json' });
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(jsonEntry.data.toString('utf-8'));
+    } catch {
+      return sendJson(res, 400, { error: 'Invalid project.json inside backup' });
+    }
+
+    const oldId = typeof parsed.id === 'string' ? parsed.id : '';
+    const newId = `proj-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    const dir = projectPath(newId);
+    const assetsDir = path.join(dir, 'assets');
+    const fontsDir = path.join(dir, 'fonts');
+    await fs.mkdir(assetsDir, { recursive: true });
+    await fs.mkdir(fontsDir, { recursive: true });
+
+    // Extract assets/ and fonts/
+    for (const entry of entries) {
+      const normalized = entry.name.replace(/^[^/]+\/(?=(assets|fonts)\/)/, '');
+      if (normalized.startsWith('assets/')) {
+        const fname = normalized.slice('assets/'.length);
+        if (isSafeSegment(fname)) {
+          await fs.writeFile(path.join(assetsDir, fname), entry.data);
+        }
+      } else if (normalized.startsWith('fonts/')) {
+        const fname = normalized.slice('fonts/'.length);
+        if (isSafeSegment(fname)) {
+          await fs.writeFile(path.join(fontsDir, fname), entry.data);
+        }
+      }
+    }
+
+    // Rewrite any old project asset/font URLs to the new project ID
+    let rewritten = parsed;
+    if (oldId) {
+      const oldPrefix = `/api/projects/${oldId}/`;
+      const newPrefix = `/api/projects/${newId}/`;
+      rewritten = JSON.parse(JSON.stringify(parsed).split(oldPrefix).join(newPrefix));
+    }
+
+    const restored = {
+      ...rewritten,
+      id: newId,
+      version: 1,
+      updatedAt: new Date().toISOString(),
+    };
+    await fs.writeFile(path.join(dir, 'project.json'), JSON.stringify(restored, null, 2), 'utf-8');
+    return sendJson(res, 201, restored);
   }
 
   // Match /api/projects/:id...
@@ -210,6 +435,58 @@ async function handleApi(req, res, urlObj) {
       }
     }
 
+    // GET /api/projects/:id/backup — download full .manga.zip (project.json + assets + fonts)
+    if (parts[3] === 'backup' && parts.length === 4 && method === 'GET') {
+      let projectRaw;
+      try {
+        projectRaw = await fs.readFile(jsonFile);
+      } catch {
+        return sendJson(res, 404, { error: 'Project not found' });
+      }
+
+      let projectName = id;
+      try {
+        const parsed = JSON.parse(projectRaw.toString('utf-8'));
+        if (parsed.name) projectName = parsed.name;
+      } catch {
+        // fallback to id
+      }
+
+      const zipEntries = [{ name: 'project.json', data: projectRaw }];
+      for (const sub of ['assets', 'fonts']) {
+        const subDir = path.join(dir, sub);
+        try {
+          const files = await fs.readdir(subDir);
+          for (const fname of files) {
+            if (!isSafeSegment(fname)) continue;
+            const full = path.join(subDir, fname);
+            const stat = await fs.stat(full);
+            if (!stat.isFile()) continue;
+            const data = await fs.readFile(full);
+            zipEntries.push({ name: `${sub}/${fname}`, data });
+          }
+        } catch {
+          // ignore missing subdir
+        }
+      }
+
+      const zipBuf = createZipBuffer(zipEntries);
+      const safeName =
+        String(projectName)
+          .replace(/[^a-zA-Z0-9._-]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 60) || id;
+
+      res.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Length': zipBuf.length,
+        'Content-Disposition': `attachment; filename="${safeName}.manga.zip"`,
+        'Cache-Control': 'no-store',
+      });
+      res.end(zipBuf);
+      return;
+    }
+
     // /api/projects/:id/assets
     if (parts[3] === 'assets' && parts.length === 4 && method === 'POST') {
       const buf = await readBodyBuffer(req, MAX_UPLOAD_BYTES);
@@ -268,7 +545,7 @@ async function handleApi(req, res, urlObj) {
       return;
     }
 
-    // POST /api/projects/:id/merge-pages (combine pages from another project, e.g., teammate's half)
+    // POST /api/projects/:id/merge-pages
     if (parts[3] === 'merge-pages' && parts.length === 4 && method === 'POST') {
       const buf = await readBodyBuffer(req, MAX_JSON_BYTES);
       const { sourceProjectId } = JSON.parse(buf.toString('utf-8'));
@@ -278,7 +555,6 @@ async function handleApi(req, res, urlObj) {
       const srcProject = JSON.parse(await fs.readFile(path.join(srcDir, 'project.json'), 'utf-8'));
       const destProject = JSON.parse(await fs.readFile(jsonFile, 'utf-8'));
 
-      // Copy assets & fonts from source into destination
       for (const sub of ['assets', 'fonts']) {
         const fromSub = path.join(srcDir, sub);
         const toSub = path.join(dir, sub);
@@ -307,7 +583,9 @@ async function handleApi(req, res, urlObj) {
       }));
 
       const existingFontFiles = new Set((destProject.customFonts || []).map((f) => f.filename));
-      const importedFonts = rewriteUrls(srcProject.customFonts || []).filter((f) => !existingFontFiles.has(f.filename));
+      const importedFonts = rewriteUrls(srcProject.customFonts || []).filter(
+        (f) => !existingFontFiles.has(f.filename)
+      );
 
       const updated = {
         ...destProject,
@@ -333,7 +611,6 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // Serve built frontend in production (dist/)
     if (existsSync(DIST_DIR)) {
       const reqPath = urlObj.pathname === '/' ? '/index.html' : urlObj.pathname;
       const safePath = path.normalize(reqPath).replace(/^(\.\.[/\\])+/, '');
@@ -342,7 +619,6 @@ const server = http.createServer(async (req, res) => {
         const served = await serveFile(res, fullPath, reqPath.startsWith('/assets/'));
         if (served) return;
       }
-      // SPA fallback
       const servedIndex = await serveFile(res, path.join(DIST_DIR, 'index.html'), false);
       if (servedIndex) return;
     }
@@ -365,4 +641,5 @@ await ensureDirs();
 server.listen(PORT, HOST, () => {
   console.log(`Manga Studio server listening at http://${HOST}:${PORT}`);
   console.log(`Data directory: ${DATA_DIR}`);
+  console.log(`Password lock: ${AUTH_ENABLED ? 'ENABLED (30-day signed cookie)' : 'disabled (set APP_PASSWORD to enable)'}`);
 });

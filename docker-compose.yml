@@ -15,5 +15,7 @@ services:
     environment:
       - PORT=3001
       - DATA_DIR=/data
+      # Optional: set a password to lock access on public domains (30-day signed cookie)
+      # - APP_PASSWORD=change-me-to-a-strong-password
     volumes:
       - ./data:/data

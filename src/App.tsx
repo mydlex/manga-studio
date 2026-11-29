@@ -7,6 +7,7 @@ import {
   FolderOpen,
   Hand,
   Hexagon,
+  LogOut,
   MousePointer2,
   Redo2,
   Ruler,
@@ -56,6 +57,7 @@ import { AlignMode, InspectorPanel } from './components/InspectorPanel';
 import { ProjectModal } from './components/ProjectModal';
 import { ExportModal } from './components/ExportModal';
 import { BubbleOverrideFields, GlobalSettingsModal } from './components/GlobalSettingsModal';
+import { LockScreen } from './components/LockScreen';
 
 const MAX_HISTORY = 45;
 
@@ -79,6 +81,9 @@ async function registerCustomFontInBrowser(font: CustomFont) {
 }
 
 export const App: React.FC = () => {
+  const [authState, setAuthState] = useState<'checking' | 'locked' | 'unlocked'>('checking');
+  const [authRequired, setAuthRequired] = useState(false);
+
   const [project, setProject] = useState<Project | null>(null);
   const [projectsList, setProjectsList] = useState<ProjectSummary[]>([]);
   const [currentPageIndex, setCurrentPageIndex] = useState(0);
@@ -146,38 +151,54 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const loadInitialProjects = useCallback(async () => {
+    try {
+      const list = await api.listProjects();
+      setProjectsList(list);
+      if (list.length > 0) {
+        const loaded = await api.loadProject(list[0].id);
+        await applyLoadedProject(loaded);
+        setStatusMsg(`Loaded "${loaded.name}"`);
+      } else {
+        const fresh = createDefaultProject('My Manga Assignment', 1);
+        const created = await api.createProject(fresh);
+        setProjectsList([
+          {
+            id: created.id,
+            name: created.name,
+            updatedAt: created.updatedAt,
+            version: created.version,
+            pageCount: created.pages.length,
+          },
+        ]);
+        await applyLoadedProject(created);
+        setStatusMsg('Created new project');
+      }
+    } catch (err) {
+      console.error(err);
+      const fallback = createDefaultProject('Offline Draft', 1);
+      await applyLoadedProject(fallback);
+      setStatusMsg('Warning: Backend server offline (changes will not save to disk)');
+    }
+  }, [applyLoadedProject]);
+
   useEffect(() => {
     (async () => {
       try {
-        const list = await api.listProjects();
-        setProjectsList(list);
-        if (list.length > 0) {
-          const loaded = await api.loadProject(list[0].id);
-          await applyLoadedProject(loaded);
-          setStatusMsg(`Loaded "${loaded.name}"`);
-        } else {
-          const fresh = createDefaultProject('My Manga Assignment', 1);
-          const created = await api.createProject(fresh);
-          setProjectsList([
-            {
-              id: created.id,
-              name: created.name,
-              updatedAt: created.updatedAt,
-              version: created.version,
-              pageCount: created.pages.length,
-            },
-          ]);
-          await applyLoadedProject(created);
-          setStatusMsg('Created new project');
+        const st = await api.getAuthStatus();
+        setAuthRequired(st.authRequired);
+        if (st.authRequired && !st.authenticated) {
+          setAuthState('locked');
+          return;
         }
-      } catch (err) {
-        console.error(err);
-        const fallback = createDefaultProject('Offline Draft', 1);
-        await applyLoadedProject(fallback);
-        setStatusMsg('Warning: Backend server offline (changes will not save to disk)');
+        setAuthState('unlocked');
+        await loadInitialProjects();
+      } catch {
+        setAuthState('unlocked');
+        await loadInitialProjects();
       }
     })();
-  }, [applyLoadedProject]);
+  }, [loadInitialProjects]);
 
   const handleSave = useCallback(
     async (force = false) => {
@@ -1064,6 +1085,21 @@ export const App: React.FC = () => {
     setDirty(true);
   };
 
+  if (authState === 'checking') {
+    return <div className="loading-screen">Checking access...</div>;
+  }
+
+  if (authState === 'locked') {
+    return (
+      <LockScreen
+        onUnlocked={async () => {
+          setAuthState('unlocked');
+          await loadInitialProjects();
+        }}
+      />
+    );
+  }
+
   if (!project) {
     return <div className="loading-screen">Loading Manga Studio...</div>;
   }
@@ -1219,6 +1255,23 @@ export const App: React.FC = () => {
           <button className="btn-primary" onClick={() => setShowExportModal(true)}>
             <Download size={15} /> Export PNG / PDF
           </button>
+
+          {authRequired && (
+            <button
+              className="icon-btn"
+              title="Lock / Sign Out"
+              onClick={async () => {
+                if (dirty && !window.confirm('You have unsaved changes. Lock & sign out anyway?')) {
+                  return;
+                }
+                await api.logoutSession();
+                setProject(null);
+                setAuthState('locked');
+              }}
+            >
+              <LogOut size={16} />
+            </button>
+          )}
         </div>
       </header>
 
@@ -1436,6 +1489,13 @@ export const App: React.FC = () => {
             setProjectsList(await api.listProjects());
             setShowProjectsModal(false);
             setStatusMsg(`Appended pages! Total: ${merged.pages.length} pages`);
+          }}
+          onImportBackup={async (file) => {
+            const imported = await api.importProjectBackup(file);
+            setProjectsList(await api.listProjects());
+            await applyLoadedProject(imported);
+            setShowProjectsModal(false);
+            setStatusMsg(`Restored backup "${imported.name}" (${imported.pages.length} pages)`);
           }}
         />
       )}

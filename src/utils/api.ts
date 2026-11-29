@@ -5,6 +5,65 @@ export interface SaveConflictError extends Error {
   serverVersion: number;
 }
 
+export interface AuthStatus {
+  authRequired: boolean;
+  authenticated: boolean;
+}
+
+export async function getAuthStatus(): Promise<AuthStatus> {
+  const res = await fetch('/api/auth/status');
+  if (!res.ok) throw new Error('Failed to check auth status');
+  return res.json();
+}
+
+export async function loginWithPassword(password: string): Promise<void> {
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+  if (!res.ok) {
+    let msg = 'Incorrect password';
+    try {
+      const data = await res.json();
+      if (data?.error) msg = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+}
+
+export async function logoutSession(): Promise<void> {
+  await fetch('/api/auth/logout', { method: 'POST' });
+}
+
+export function getProjectBackupUrl(id: string): string {
+  return `/api/projects/${encodeURIComponent(id)}/backup`;
+}
+
+export async function importProjectBackup(file: File): Promise<Project> {
+  const res = await fetch('/api/projects/import-backup', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/zip',
+      'X-Filename': encodeURIComponent(file.name),
+    },
+    body: file,
+  });
+  if (!res.ok) {
+    let msg = 'Failed to import backup';
+    try {
+      const data = await res.json();
+      if (data?.error) msg = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  return res.json();
+}
+
 export async function listProjects(): Promise<ProjectSummary[]> {
   const res = await fetch('/api/projects');
   if (!res.ok) throw new Error('Failed to list projects');

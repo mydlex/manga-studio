@@ -57,8 +57,10 @@ Manga Studio is designed for creators who already prepare their backgrounds and 
 - **Global Defaults & Batch Override**: update panel border thickness/color or speech bubble font, size, line height, border width, padding, and roundness across the current page or **all pages at once**.
 - **Photoshop-style split right sidebar**: independent scrollable **Properties** (top) and **Page Layers** (bottom) with a draggable resize bar, collapsible panel folders, color-coded type badges (`IMG`, `BUB`, `TXT`, `SFX`, `MNP`), and auto-expand/scroll to the selected item.
 
-### Batch Export & Team Collaboration
+### Batch Export, Backups & Password Lock
 - **300 DPI PNGs** (`2480 × 3508 px`) and **print-ready multi-page A4 PDF** export (single page, page range, or all pages—rendered client-side with all images and fonts embedded).
+- **1-Click `.manga.zip` Backup & Restore**: download any project as a single portable `.manga.zip` archive (packaging `project.json`, all `assets/`, and custom `fonts/` with zero base64 bloat) and import it back into any Manga Studio instance.
+- **Optional Password Lock (`APP_PASSWORD`)**: set the `APP_PASSWORD` environment variable when hosting on a public domain to protect all API routes & assets behind a 30-day HMAC-signed `HttpOnly` cookie with brute-force rate limiting and a top-bar Logout button (leave unset on local PC for instant open).
 - **Local disk storage** with SHA-256 deduplicated image assets (`data/projects/<id>/`), optimistic version conflict detection (`HTTP 409`), and **Append Pages from Another Project** so two creators can split a chapter and merge into one PDF.
 
 ---
@@ -106,6 +108,8 @@ services:
     environment:
       - PORT=3001
       - DATA_DIR=/data
+      # Optional: set APP_PASSWORD to require a password on public domains (30-day signed cookie)
+      - APP_PASSWORD=your-secret-password
     volumes:
       - ./data:/data
 ```
