@@ -346,6 +346,7 @@ export const MangaCanvas: React.FC<MangaCanvasProps> = ({
   const [isDragOver, setIsDragOver] = useState(false);
   const [spacePressed, setSpacePressed] = useState(false);
   const [altPressed, setAltPressed] = useState(false);
+  const [ctrlPressed, setCtrlPressed] = useState(false);
 
   const latestPageRef = useRef(page);
   latestPageRef.current = page;
@@ -383,6 +384,7 @@ export const MangaCanvas: React.FC<MangaCanvasProps> = ({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Alt') setAltPressed(true);
+      if (e.key === 'Control' || e.key === 'Meta') setCtrlPressed(true);
       if (e.code === 'Space' && !isTypingTarget(e.target)) {
         e.preventDefault();
         setSpacePressed(true);
@@ -400,10 +402,12 @@ export const MangaCanvas: React.FC<MangaCanvasProps> = ({
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.key === 'Alt') setAltPressed(false);
+      if (e.key === 'Control' || e.key === 'Meta') setCtrlPressed(false);
       if (e.code === 'Space') setSpacePressed(false);
     };
     const onBlur = () => {
       setAltPressed(false);
+      setCtrlPressed(false);
       setSpacePressed(false);
     };
     window.addEventListener('keydown', onKeyDown);
@@ -516,11 +520,12 @@ export const MangaCanvas: React.FC<MangaCanvasProps> = ({
     if (toolMode !== 'select') return;
     const pt = clientToPage(e.clientX, e.clientY);
 
-    // Check if right-clicked an item (top-most first)
+    // Check if right-clicked an item (skip locked items unless holding Ctrl)
     const hitItem = [...page.items]
       .reverse()
       .find((it) => {
         if (!it.visible) return false;
+        if (it.locked && !(e.ctrlKey || e.metaKey)) return false;
         const hw = it.type === 'sfx' ? 280 : it.width / 2;
         const hh = it.type === 'sfx' ? 120 : it.height / 2;
         return Math.abs(pt.x - it.x) <= hw && Math.abs(pt.y - it.y) <= hh;
@@ -1371,6 +1376,7 @@ export const MangaCanvas: React.FC<MangaCanvasProps> = ({
               pageIndex={pageIndex}
               settings={settings}
               interactive={toolMode === 'select' && !spacePressed}
+              allowLockedSelect={ctrlPressed}
               selectedItemId={singleSelectedItem?.id || null}
               selectedPanelId={selectedPanelId}
               selectedSfxCharIndex={selectedSfxCharIndex}

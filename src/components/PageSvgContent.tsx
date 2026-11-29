@@ -23,6 +23,7 @@ export interface PageSvgContentProps {
   pageIndex: number;
   settings: ProjectSettings;
   interactive?: boolean;
+  allowLockedSelect?: boolean;
   selectedItemId?: string | null;
   selectedPanelId?: string | null;
   selectedSfxCharIndex?: number | null;
@@ -152,36 +153,58 @@ function renderBubbleItem(item: BubbleItem) {
   );
 }
 
-function renderManpuItem(item: ManpuItem) {
+function renderManpuItem(item: ManpuItem, interactive: boolean) {
   if (item.presetId === 'custom' && item.customUrl) {
     return (
-      <image
-        href={item.customUrl}
-        x={-item.width / 2}
-        y={-item.height / 2}
-        width={item.width}
-        height={item.height}
-        preserveAspectRatio="xMidYMid meet"
-      />
+      <g>
+        {interactive && (
+          <rect
+            x={-item.width / 2}
+            y={-item.height / 2}
+            width={item.width}
+            height={item.height}
+            fill="transparent"
+          />
+        )}
+        <image
+          href={item.customUrl}
+          x={-item.width / 2}
+          y={-item.height / 2}
+          width={item.width}
+          height={item.height}
+          preserveAspectRatio="xMidYMid meet"
+        />
+      </g>
     );
   }
   const preset = getManpuPreset(item.presetId);
   if (!preset) return null;
   const innerSvg = preset.renderPaths(item.color, item.secondaryColor, item.strokeWidth);
   return (
-    <svg
-      x={-item.width / 2}
-      y={-item.height / 2}
-      width={item.width}
-      height={item.height}
-      viewBox="0 0 100 100"
-      overflow="visible"
-      dangerouslySetInnerHTML={{ __html: innerSvg }}
-    />
+    <g>
+      {interactive && (
+        <rect
+          x={-item.width / 2}
+          y={-item.height / 2}
+          width={item.width}
+          height={item.height}
+          fill="transparent"
+        />
+      )}
+      <svg
+        x={-item.width / 2}
+        y={-item.height / 2}
+        width={item.width}
+        height={item.height}
+        viewBox="0 0 100 100"
+        overflow="visible"
+        dangerouslySetInnerHTML={{ __html: innerSvg }}
+      />
+    </g>
   );
 }
 
-function renderFreeTextItem(item: FreeTextItem) {
+function renderFreeTextItem(item: FreeTextItem, interactive: boolean) {
   const lines = wrapTextLines(
     item.text,
     item.width,
@@ -202,28 +225,39 @@ function renderFreeTextItem(item: FreeTextItem) {
       : 0;
 
   return (
-    <text
-      x={textX}
-      y={startY}
-      textAnchor={anchor}
-      fill={item.textColor}
-      stroke={item.strokeWidth > 0 ? item.strokeColor : 'none'}
-      strokeWidth={item.strokeWidth}
-      strokeLinejoin="round"
-      paintOrder="stroke fill"
-      fontFamily={`"${item.fontFamily}", sans-serif`}
-      fontSize={item.fontSize}
-      fontWeight={item.fontWeight}
-      fontStyle={item.fontStyle}
-      letterSpacing={item.letterSpacing}
-      style={{ userSelect: 'none' }}
-    >
-      {lines.map((line, i) => (
-        <tspan key={i} x={textX} dy={i === 0 ? 0 : lineStep}>
-          {line || ' '}
-        </tspan>
-      ))}
-    </text>
+    <g>
+      {interactive && (
+        <rect
+          x={-item.width / 2}
+          y={-item.height / 2}
+          width={item.width}
+          height={item.height}
+          fill="transparent"
+        />
+      )}
+      <text
+        x={textX}
+        y={startY}
+        textAnchor={anchor}
+        fill={item.textColor}
+        stroke={item.strokeWidth > 0 ? item.strokeColor : 'none'}
+        strokeWidth={item.strokeWidth}
+        strokeLinejoin="round"
+        paintOrder="stroke fill"
+        fontFamily={`"${item.fontFamily}", sans-serif`}
+        fontSize={item.fontSize}
+        fontWeight={item.fontWeight}
+        fontStyle={item.fontStyle}
+        letterSpacing={item.letterSpacing}
+        style={{ userSelect: 'none' }}
+      >
+        {lines.map((line, i) => (
+          <tspan key={i} x={textX} dy={i === 0 ? 0 : lineStep}>
+            {line || ' '}
+          </tspan>
+        ))}
+      </text>
+    </g>
   );
 }
 
@@ -320,6 +354,7 @@ export const PageSvgContent: React.FC<PageSvgContentProps> = ({
   pageIndex,
   settings,
   interactive = false,
+  allowLockedSelect = false,
   selectedItemId = null,
   selectedSfxCharIndex = null,
   onPanelPointerDown,
@@ -349,14 +384,20 @@ export const PageSvgContent: React.FC<PageSvgContentProps> = ({
   const renderSingleItem = (item: CanvasItem) => {
     if (!item.visible) return null;
     const isSelected = interactive && selectedItemId === item.id;
+    const clickThrough = interactive && item.locked && !allowLockedSelect;
     return (
       <g
         key={item.id}
         transform={getItemTransform(item)}
         opacity={item.opacity}
-        style={interactive ? { cursor: item.locked ? 'not-allowed' : 'move' } : undefined}
+        pointerEvents={clickThrough ? 'none' : undefined}
+        style={
+          interactive && !clickThrough
+            ? { cursor: item.locked ? 'pointer' : 'move' }
+            : undefined
+        }
         onPointerDown={
-          interactive && onItemPointerDown
+          interactive && !clickThrough && onItemPointerDown
             ? (e) => {
                 if (e.button === 1) return; // let middle-mouse pan bubble up
                 e.stopPropagation();
@@ -365,7 +406,7 @@ export const PageSvgContent: React.FC<PageSvgContentProps> = ({
             : undefined
         }
         onDoubleClick={
-          interactive && onItemDoubleClick
+          interactive && !clickThrough && onItemDoubleClick
             ? (e) => {
                 e.stopPropagation();
                 onItemDoubleClick(e, item);
@@ -375,8 +416,8 @@ export const PageSvgContent: React.FC<PageSvgContentProps> = ({
       >
         {item.type === 'image' && renderImageItem(item)}
         {item.type === 'bubble' && renderBubbleItem(item)}
-        {item.type === 'manpu' && renderManpuItem(item)}
-        {item.type === 'text' && renderFreeTextItem(item)}
+        {item.type === 'manpu' && renderManpuItem(item, interactive)}
+        {item.type === 'text' && renderFreeTextItem(item, interactive)}
         {item.type === 'sfx' &&
           renderSfxItem(item, interactive, isSelected, selectedSfxCharIndex, onSelectSfxChar)}
       </g>

@@ -150,6 +150,7 @@ Point your Cloudflare Tunnel / reverse proxy to `http://localhost:3001`.
 | Snap Knife cut to 0° / 45° / 90° | **Hold `Shift`** while slicing |
 | Toggle aspect-ratio lock | **Hold `Shift`** while dragging image corner |
 | Multi-select items | **`Shift + Click`** or **box-drag** across canvas |
+| Select a locked layer on canvas | **Hold `Ctrl` + Click** (locked layers are click-through by default!) |
 | Delete panel corner node | **Hold `Alt`** (turns nodes into red `−`) and click, or **Right-Click** node |
 | Unlink neighbor panel gutter | **Hold `Ctrl`** while dragging a panel side |
 | Bypass snapping temporarily | **Hold `Alt`** while dragging |
