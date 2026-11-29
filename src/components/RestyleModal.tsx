@@ -1,6 +1,7 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  Crop,
   Eye,
   EyeOff,
   ImagePlus,
@@ -15,7 +16,13 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { ImageItem, Project } from '../types';
+import type { ImageItem, Panel, Project } from '../types';
+import type { BBox } from '../utils/geometry';
+import {
+  VisibleCropInfo,
+  computeVisibleCrop,
+  renderVisibleCropDataUrl,
+} from '../utils/panelCrop';
 import {
   SCOTT_PILGRIM_PRESET,
   SdRestyleSettings,
@@ -41,11 +48,21 @@ import {
 import { NumberInput } from './NumberInput';
 
 interface UniqueProjectImage {
+  key: string;
   assetUrl: string;
   assetFilename: string;
   name: string;
   pageNumbers: number[];
   usageCount: number;
+}
+
+interface PanelImageEntry {
+  key: string; // `${pageId}::${item.id}`
+  pageId: string;
+  pageNumber: number;
+  item: ImageItem;
+  panel: Panel | null;
+  cropInfo: VisibleCropInfo;
 }
 
 interface BatchEntryState {
@@ -56,23 +73,80 @@ interface BatchEntryState {
   error?: string;
 }
 
+export interface SpecificItemReplacement {
+  pageId: string;
+  itemId: string;
+  file: File;
+  fitRect?: BBox;
+}
+
 interface RestyleModalProps {
   project: Project;
   initialItem: ImageItem | null;
   onClose: () => void;
-  onReplaceSingleItem: (itemId: string, file: File) => Promise<void>;
+  onReplaceSingleItem: (itemId: string, file: File, fitRect?: BBox) => Promise<void>;
+  onReplaceSpecificItems: (replacements: SpecificItemReplacement[]) => Promise<void>;
   onReplaceAssetEverywhere: (replacements: Array<{ oldAssetUrl: string; file: File }>) => Promise<void>;
 }
+
+const previewThumbCache = new Map<string, string>();
+
+const CropPreviewImg: React.FC<{
+  item: ImageItem;
+  panel: Panel | null;
+  cropToPanel: boolean;
+  maxSide: number;
+  className?: string;
+  alt: string;
+}> = ({ item, panel, cropToPanel, maxSide, className, alt }) => {
+  const cropInfo = useMemo(() => computeVisibleCrop(item, panel), [item, panel]);
+  const shouldCrop = cropToPanel && cropInfo.isCropped;
+  const cacheKey = `${item.assetUrl}|${item.x}|${item.y}|${item.width}|${item.height}|${item.rotation}|${item.flipX}|${item.flipY}|${panel?.id || ''}|${Math.round(cropInfo.visibleRect.minX)}_${Math.round(cropInfo.visibleRect.minY)}_${Math.round(cropInfo.visibleRect.width)}_${Math.round(cropInfo.visibleRect.height)}|${maxSide}`;
+
+  const [src, setSrc] = useState<string>(() => {
+    if (!shouldCrop) return item.assetUrl;
+    return previewThumbCache.get(cacheKey) || item.assetUrl;
+  });
+
+  useEffect(() => {
+    if (!shouldCrop) {
+      setSrc(item.assetUrl);
+      return;
+    }
+    const cached = previewThumbCache.get(cacheKey);
+    if (cached) {
+      setSrc(cached);
+      return;
+    }
+    let cancelled = false;
+    renderVisibleCropDataUrl(item, panel, maxSide, 0.88)
+      .then((res) => {
+        if (cancelled) return;
+        previewThumbCache.set(cacheKey, res.dataUrl);
+        setSrc(res.dataUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setSrc(item.assetUrl);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldCrop, cacheKey, item, panel, maxSide]);
+
+  return <img src={src} alt={alt} className={className} />;
+};
 
 export const RestyleModal: React.FC<RestyleModalProps> = ({
   project,
   initialItem,
   onClose,
   onReplaceSingleItem,
+  onReplaceSpecificItems,
   onReplaceAssetEverywhere,
 }) => {
   const [provider, setProvider] = useState<'gemini' | 'sd'>('gemini');
   const [mode, setMode] = useState<'single' | 'batch'>(initialItem ? 'single' : 'batch');
+  const [cropToPanel, setCropToPanel] = useState<boolean>(true);
 
   // === Gemini API state ===
   const [geminiSettings, setGeminiSettings] = useState<GeminiRestyleSettings>(() =>
@@ -99,11 +173,51 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
     dataUrl: string;
     metaLabel: string;
     seed?: number;
+    wasCropped: boolean;
   } | null>(null);
   const [singleError, setSingleError] = useState<string | null>(null);
   const [applying, setApplying] = useState(false);
 
-  // Unique images across all pages for Batch Restyle
+  // Locate the panel for initialItem (for Single Image mode)
+  const initialPanel = useMemo<Panel | null>(() => {
+    if (!initialItem || !initialItem.panelId) return null;
+    for (const pg of project.pages) {
+      if (pg.items.some((it) => it.id === initialItem.id)) {
+        return pg.panels.find((p) => p.id === initialItem.panelId) || null;
+      }
+    }
+    return null;
+  }, [project, initialItem]);
+
+  const initialCropInfo = useMemo<VisibleCropInfo | null>(
+    () => (initialItem ? computeVisibleCrop(initialItem, initialPanel) : null),
+    [initialItem, initialPanel]
+  );
+
+  // Every placed ImageItem across all pages (used when cropToPanel is ON)
+  const panelEntries = useMemo<PanelImageEntry[]>(() => {
+    const list: PanelImageEntry[] = [];
+    project.pages.forEach((pg, idx) => {
+      const pageNumber = project.settings.startPageNumber + idx;
+      const panelMap = new Map(pg.panels.map((p) => [p.id, p]));
+      for (const it of pg.items) {
+        if (it.type !== 'image' || !it.assetUrl) continue;
+        const panel = it.panelId ? panelMap.get(it.panelId) || null : null;
+        const cropInfo = computeVisibleCrop(it, panel);
+        list.push({
+          key: `${pg.id}::${it.id}`,
+          pageId: pg.id,
+          pageNumber,
+          item: it,
+          panel,
+          cropInfo,
+        });
+      }
+    });
+    return list;
+  }, [project]);
+
+  // Unique source asset files across all pages (used when cropToPanel is OFF)
   const uniqueImages = useMemo<UniqueProjectImage[]>(() => {
     const map = new Map<string, UniqueProjectImage>();
     project.pages.forEach((pg, idx) => {
@@ -116,6 +230,7 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
           existing.usageCount += 1;
         } else {
           map.set(it.assetUrl, {
+            key: `full::${it.assetUrl}`,
             assetUrl: it.assetUrl,
             assetFilename: it.assetFilename,
             name: it.name,
@@ -128,15 +243,17 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
     return Array.from(map.values());
   }, [project]);
 
-  const [batchStates, setBatchStates] = useState<Record<string, BatchEntryState>>(() => {
-    const init: Record<string, BatchEntryState> = {};
-    for (const u of uniqueImages) {
-      init[u.assetUrl] = { selected: true, status: 'idle' };
-    }
-    return init;
-  });
+  const [batchStates, setBatchStates] = useState<Record<string, BatchEntryState>>({});
   const [batchRunning, setBatchRunning] = useState(false);
   const stopBatchRef = useRef(false);
+
+  const getBatchState = (key: string): BatchEntryState =>
+    batchStates[key] || { selected: true, status: 'idle' };
+
+  const croppedCountInProject = useMemo(
+    () => panelEntries.filter((e) => e.cropInfo.isCropped).length,
+    [panelEntries]
+  );
 
   const updateGemini = (patch: Partial<GeminiRestyleSettings>) => {
     setGeminiSettings((prev) => {
@@ -193,10 +310,7 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
 
   const pinDataUrlAsStyleRef = (dataUrl: string, label: string) => {
     setStyleRefs((prev) => {
-      const next = [
-        ...prev,
-        { id: `ref-${Date.now()}`, name: label, dataUrl },
-      ];
+      const next = [...prev, { id: `ref-${Date.now()}`, name: label, dataUrl }];
       return next.slice(-3);
     });
   };
@@ -251,18 +365,18 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
   };
 
   const runRestyleOnce = async (
-    assetUrl: string,
+    sourceUrlOrDataUrl: string,
     forceRandomSeed = false
   ): Promise<{ dataUrl: string; metaLabel: string; seed?: number }> => {
     if (provider === 'gemini') {
-      const res = await runGeminiRestyle(assetUrl, geminiSettings, styleRefs);
+      const res = await runGeminiRestyle(sourceUrlOrDataUrl, geminiSettings, styleRefs);
       return {
         dataUrl: res.dataUrl,
         metaLabel: `${geminiSettings.model} • ${res.aspectRatioUsed}`,
       };
     }
     const res = await runImg2ImgRestyle(
-      assetUrl,
+      sourceUrlOrDataUrl,
       sdSettings,
       forceRandomSeed ? -1 : sdSettings.seed
     );
@@ -278,8 +392,16 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
     setSingleBusy(true);
     setSingleError(null);
     try {
-      const res = await runRestyleOnce(initialItem.assetUrl, forceRandomSeed);
-      setSingleResult(res);
+      const useCrop = Boolean(cropToPanel && initialCropInfo?.isCropped);
+      const sourceUrl = useCrop
+        ? (await renderVisibleCropDataUrl(initialItem, initialPanel, 1536, 0.93)).dataUrl
+        : initialItem.assetUrl;
+      const res = await runRestyleOnce(sourceUrl, forceRandomSeed);
+      setSingleResult({
+        ...res,
+        metaLabel: useCrop ? `${res.metaLabel} • Panel Crop` : res.metaLabel,
+        wasCropped: useCrop,
+      });
     } catch (err) {
       setSingleError(err instanceof Error ? err.message : 'Generation failed');
     } finally {
@@ -292,10 +414,14 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
     setApplying(true);
     try {
       const file = await dataUrlToPngFile(singleResult.dataUrl, `${initialItem.name}_restyle.png`);
-      if (everywhere) {
+      if (everywhere && !singleResult.wasCropped) {
         await onReplaceAssetEverywhere([{ oldAssetUrl: initialItem.assetUrl, file }]);
       } else {
-        await onReplaceSingleItem(initialItem.id, file);
+        const fitRect =
+          singleResult.wasCropped && initialCropInfo?.isCropped
+            ? initialCropInfo.visibleRect
+            : undefined;
+        await onReplaceSingleItem(initialItem.id, file, fitRect);
       }
       onClose();
     } catch (err) {
@@ -305,31 +431,37 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
     }
   };
 
-  const runBatchOne = async (u: UniqueProjectImage, forceRandom = false) => {
+  const runBatchEntry = async (
+    key: string,
+    getSourceUrl: () => Promise<string>,
+    cropTag: string | null,
+    forceRandom = false
+  ) => {
     setBatchStates((prev) => ({
       ...prev,
-      [u.assetUrl]: {
-        ...(prev[u.assetUrl] || { selected: true }),
+      [key]: {
+        ...(prev[key] || { selected: true }),
         status: 'running',
         error: undefined,
       },
     }));
     try {
-      const res = await runRestyleOnce(u.assetUrl, forceRandom);
+      const sourceUrl = await getSourceUrl();
+      const res = await runRestyleOnce(sourceUrl, forceRandom);
       setBatchStates((prev) => ({
         ...prev,
-        [u.assetUrl]: {
-          ...(prev[u.assetUrl] || { selected: true }),
+        [key]: {
+          ...(prev[key] || { selected: true }),
           status: 'done',
           resultDataUrl: res.dataUrl,
-          metaLabel: res.metaLabel,
+          metaLabel: cropTag ? `${res.metaLabel} • ${cropTag}` : res.metaLabel,
         },
       }));
     } catch (err) {
       setBatchStates((prev) => ({
         ...prev,
-        [u.assetUrl]: {
-          ...(prev[u.assetUrl] || { selected: true }),
+        [key]: {
+          ...(prev[key] || { selected: true }),
           status: 'error',
           error: err instanceof Error ? err.message : 'Failed',
         },
@@ -337,43 +469,93 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
     }
   };
 
+  const activeKeys = cropToPanel
+    ? panelEntries.map((e) => e.key)
+    : uniqueImages.map((u) => u.key);
+
   const handleStartBatch = async () => {
     if (batchRunning) return;
     stopBatchRef.current = false;
     setBatchRunning(true);
     try {
       let processed = 0;
-      for (const u of uniqueImages) {
-        if (stopBatchRef.current) break;
-        const st = batchStates[u.assetUrl];
-        if (!st?.selected) continue;
-        if (processed > 0 && provider === 'gemini' && geminiSettings.delayMs > 0) {
-          await new Promise((r) => setTimeout(r, geminiSettings.delayMs));
+      if (cropToPanel) {
+        for (const entry of panelEntries) {
           if (stopBatchRef.current) break;
+          if (!getBatchState(entry.key).selected) continue;
+          if (processed > 0 && provider === 'gemini' && geminiSettings.delayMs > 0) {
+            await new Promise((r) => setTimeout(r, geminiSettings.delayMs));
+            if (stopBatchRef.current) break;
+          }
+          await runBatchEntry(
+            entry.key,
+            async () =>
+              entry.cropInfo.isCropped
+                ? (await renderVisibleCropDataUrl(entry.item, entry.panel, 1536, 0.93)).dataUrl
+                : entry.item.assetUrl,
+            entry.cropInfo.isCropped ? `Cropped ${entry.cropInfo.visiblePercent}%` : null,
+            false
+          );
+          processed++;
         }
-        await runBatchOne(u, false);
-        processed++;
+      } else {
+        for (const u of uniqueImages) {
+          if (stopBatchRef.current) break;
+          if (!getBatchState(u.key).selected) continue;
+          if (processed > 0 && provider === 'gemini' && geminiSettings.delayMs > 0) {
+            await new Promise((r) => setTimeout(r, geminiSettings.delayMs));
+            if (stopBatchRef.current) break;
+          }
+          await runBatchEntry(u.key, async () => u.assetUrl, null, false);
+          processed++;
+        }
       }
     } finally {
       setBatchRunning(false);
     }
   };
 
-  const approvedBatchEntries = uniqueImages.filter(
-    (u) => batchStates[u.assetUrl]?.selected && batchStates[u.assetUrl]?.resultDataUrl
-  );
+  const approvedPanelEntries = panelEntries.filter((e) => {
+    const st = getBatchState(e.key);
+    return st.selected && Boolean(st.resultDataUrl);
+  });
+
+  const approvedFullEntries = uniqueImages.filter((u) => {
+    const st = getBatchState(u.key);
+    return st.selected && Boolean(st.resultDataUrl);
+  });
+
+  const approvedCount = cropToPanel ? approvedPanelEntries.length : approvedFullEntries.length;
 
   const handleApplyAllBatch = async () => {
-    if (approvedBatchEntries.length === 0 || applying) return;
+    if (approvedCount === 0 || applying) return;
     setApplying(true);
     try {
-      const replacements: Array<{ oldAssetUrl: string; file: File }> = [];
-      for (const u of approvedBatchEntries) {
-        const dataUrl = batchStates[u.assetUrl].resultDataUrl!;
-        const file = await dataUrlToPngFile(dataUrl, `${u.name}_restyle.png`);
-        replacements.push({ oldAssetUrl: u.assetUrl, file });
+      if (cropToPanel) {
+        const replacements: SpecificItemReplacement[] = [];
+        for (const entry of approvedPanelEntries) {
+          const dataUrl = batchStates[entry.key].resultDataUrl!;
+          const file = await dataUrlToPngFile(
+            dataUrl,
+            `${entry.item.name}_p${entry.pageNumber}_restyle.png`
+          );
+          replacements.push({
+            pageId: entry.pageId,
+            itemId: entry.item.id,
+            file,
+            fitRect: entry.cropInfo.isCropped ? entry.cropInfo.visibleRect : undefined,
+          });
+        }
+        await onReplaceSpecificItems(replacements);
+      } else {
+        const replacements: Array<{ oldAssetUrl: string; file: File }> = [];
+        for (const u of approvedFullEntries) {
+          const dataUrl = batchStates[u.key].resultDataUrl!;
+          const file = await dataUrlToPngFile(dataUrl, `${u.name}_restyle.png`);
+          replacements.push({ oldAssetUrl: u.assetUrl, file });
+        }
+        await onReplaceAssetEverywhere(replacements);
       }
-      await onReplaceAssetEverywhere(replacements);
       onClose();
     } catch (err) {
       setConnError(err instanceof Error ? err.message : 'Failed to apply batch images');
@@ -382,8 +564,8 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
     }
   };
 
-  const doneCount = uniqueImages.filter((u) => batchStates[u.assetUrl]?.status === 'done').length;
-  const selectedCount = uniqueImages.filter((u) => batchStates[u.assetUrl]?.selected).length;
+  const doneCount = activeKeys.filter((k) => getBatchState(k).status === 'done').length;
+  const selectedCount = activeKeys.filter((k) => getBatchState(k).selected).length;
 
   return (
     <div
@@ -434,7 +616,7 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
                   disabled={singleBusy}
                   onClick={() => setMode('batch')}
                 >
-                  Batch All ({uniqueImages.length})
+                  Batch All ({cropToPanel ? panelEntries.length : uniqueImages.length})
                 </button>
               </div>
             )}
@@ -451,6 +633,30 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
         <div className="restyle-body">
           {/* LEFT COLUMN: Provider Settings */}
           <div className="restyle-settings-col">
+            {/* Shared Panel-Crop Toggle */}
+            <div className="section-block highlight-box">
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={cropToPanel}
+                  disabled={batchRunning || singleBusy}
+                  onChange={(e) => {
+                    setCropToPanel(e.target.checked);
+                    setSingleResult(null);
+                  }}
+                />
+                <span className="inline-row" style={{ gap: 5 }}>
+                  <Crop size={13} />
+                  <b>Crop to visible panel area</b>
+                </span>
+              </label>
+              <p className="helper-text" style={{ marginTop: 4, marginBottom: 0 }}>
+                {cropToPanel
+                  ? `Sends only the zoomed/visible crop inside each panel (${croppedCountInProject} cropped panel${croppedCountInProject === 1 ? '' : 's'} detected) for sharper close-ups & exact framing.`
+                  : 'Sends full uncropped source files and preserves existing transform/zoom.'}
+              </p>
+            </div>
+
             {provider === 'gemini' ? (
               <>
                 <div className="section-block highlight-box">
@@ -505,7 +711,7 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
                   </select>
                 </div>
 
-                {/* Pinned Style Reference Images (Secret to 26-Page Consistency!) */}
+                {/* Pinned Style Reference Images */}
                 <div className="section-block highlight-box">
                   <div className="field-label-row">
                     <span>Style References ({styleRefs.length}/3)</span>
@@ -839,9 +1045,26 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
               <>
                 <div className="restyle-compare-grid">
                   <div className="compare-card">
-                    <div className="compare-label">Original ({initialItem.name})</div>
+                    <div className="compare-label">
+                      <span>Original ({initialItem.name})</span>
+                      {cropToPanel && initialCropInfo?.isCropped ? (
+                        <span className="badge-ok" style={{ marginLeft: 8 }}>
+                          Panel Crop • {initialCropInfo.visiblePercent}% visible
+                        </span>
+                      ) : (
+                        <span className="badge" style={{ marginLeft: 8 }}>
+                          Full Image
+                        </span>
+                      )}
+                    </div>
                     <div className="compare-img-box">
-                      <img src={initialItem.assetUrl} alt="Original" />
+                      <CropPreviewImg
+                        item={initialItem}
+                        panel={initialPanel}
+                        cropToPanel={cropToPanel}
+                        maxSide={768}
+                        alt="Original"
+                      />
                     </div>
                   </div>
                   <div className="compare-card">
@@ -912,19 +1135,21 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
                       )}
                       <div style={{ flex: 1 }} />
                       <button
-                        className="btn-secondary"
+                        className={singleResult.wasCropped ? 'btn-accent' : 'btn-secondary'}
                         disabled={applying}
                         onClick={() => handleApplySingle(false)}
                       >
                         <Check size={14} /> Replace This Panel
                       </button>
-                      <button
-                        className="btn-accent"
-                        disabled={applying}
-                        onClick={() => handleApplySingle(true)}
-                      >
-                        <Layers size={14} /> Replace Everywhere
-                      </button>
+                      {!singleResult.wasCropped && (
+                        <button
+                          className="btn-accent"
+                          disabled={applying}
+                          onClick={() => handleApplySingle(true)}
+                        >
+                          <Layers size={14} /> Replace Everywhere
+                        </button>
+                      )}
                     </>
                   )}
                 </div>
@@ -936,7 +1161,9 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
                 <div className="batch-toolbar">
                   <div className="inline-row">
                     <strong>
-                      {uniqueImages.length} Unique Images Across {project.pages.length} Pages
+                      {cropToPanel
+                        ? `${panelEntries.length} Panel Images Across ${project.pages.length} Pages`
+                        : `${uniqueImages.length} Unique Source Files Across ${project.pages.length} Pages`}
                     </strong>
                     <span className="badge">
                       {doneCount} / {selectedCount} done
@@ -947,12 +1174,12 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
                       className="btn-xs"
                       disabled={batchRunning}
                       onClick={() => {
-                        const allOn = selectedCount === uniqueImages.length;
+                        const allOn = selectedCount === activeKeys.length;
                         setBatchStates((prev) => {
                           const next = { ...prev };
-                          for (const u of uniqueImages) {
-                            next[u.assetUrl] = {
-                              ...(next[u.assetUrl] || { status: 'idle' }),
+                          for (const k of activeKeys) {
+                            next[k] = {
+                              ...(next[k] || { status: 'idle' }),
                               selected: !allOn,
                             };
                           }
@@ -960,7 +1187,7 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
                         });
                       }}
                     >
-                      {selectedCount === uniqueImages.length ? 'Unselect All' : 'Select All'}
+                      {selectedCount === activeKeys.length ? 'Unselect All' : 'Select All'}
                     </button>
                     {!batchRunning ? (
                       <button
@@ -982,27 +1209,25 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
                     )}
                     <button
                       className="btn-accent"
-                      disabled={approvedBatchEntries.length === 0 || batchRunning || applying}
+                      disabled={approvedCount === 0 || batchRunning || applying}
                       onClick={handleApplyAllBatch}
                     >
                       <Check size={14} />{' '}
-                      {applying
-                        ? 'Uploading...'
-                        : `Apply ${approvedBatchEntries.length} to Project`}
+                      {applying ? 'Uploading...' : `Apply ${approvedCount} to Project`}
                     </button>
                   </div>
                 </div>
 
-                {uniqueImages.length === 0 ? (
+                {activeKeys.length === 0 ? (
                   <div className="compare-placeholder" style={{ flex: 1 }}>
                     <span>No images found in this project yet.</span>
                   </div>
-                ) : (
+                ) : cropToPanel ? (
                   <div className="batch-list">
-                    {uniqueImages.map((u) => {
-                      const st = batchStates[u.assetUrl] || { selected: true, status: 'idle' };
+                    {panelEntries.map((entry) => {
+                      const st = getBatchState(entry.key);
                       return (
-                        <div key={u.assetUrl} className="batch-row">
+                        <div key={entry.key} className="batch-row">
                           <input
                             type="checkbox"
                             checked={st.selected}
@@ -1010,7 +1235,98 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
                             onChange={(e) =>
                               setBatchStates((prev) => ({
                                 ...prev,
-                                [u.assetUrl]: { ...st, selected: e.target.checked },
+                                [entry.key]: { ...st, selected: e.target.checked },
+                              }))
+                            }
+                          />
+                          <CropPreviewImg
+                            item={entry.item}
+                            panel={entry.panel}
+                            cropToPanel={true}
+                            maxSide={180}
+                            className="batch-thumb"
+                            alt={entry.item.name}
+                          />
+                          <div className="batch-meta">
+                            <strong>
+                              P{entry.pageNumber}
+                              {entry.cropInfo.panelName ? ` • ${entry.cropInfo.panelName}` : ''} —{' '}
+                              {entry.item.name}
+                            </strong>
+                            <div className="muted-tiny">
+                              {entry.cropInfo.isCropped
+                                ? `Panel Crop (${entry.cropInfo.visiblePercent}% visible)`
+                                : 'Full Image'}
+                              {st.metaLabel ? ` • ${st.metaLabel}` : ''}
+                            </div>
+                            {st.error && <div className="muted-err">{st.error}</div>}
+                          </div>
+                          <div className="batch-result-slot">
+                            {st.status === 'running' && <Loader2 size={20} className="spin" />}
+                            {st.resultDataUrl && (
+                              <img src={st.resultDataUrl} alt="Restyled" className="batch-thumb" />
+                            )}
+                            {st.status === 'idle' && <span className="muted-tiny">Pending</span>}
+                          </div>
+                          {provider === 'gemini' && st.resultDataUrl && (
+                            <button
+                              className="icon-btn"
+                              title="Pin this output as a Style Reference for remaining images"
+                              onClick={() =>
+                                pinDataUrlAsStyleRef(
+                                  st.resultDataUrl!,
+                                  `P${entry.pageNumber} ${entry.item.name}`
+                                )
+                              }
+                            >
+                              <Pin size={14} />
+                            </button>
+                          )}
+                          <button
+                            className="icon-btn"
+                            disabled={batchRunning || st.status === 'running'}
+                            title="Generate / Retry just this panel"
+                            onClick={() =>
+                              runBatchEntry(
+                                entry.key,
+                                async () =>
+                                  entry.cropInfo.isCropped
+                                    ? (
+                                        await renderVisibleCropDataUrl(
+                                          entry.item,
+                                          entry.panel,
+                                          1536,
+                                          0.93
+                                        )
+                                      ).dataUrl
+                                    : entry.item.assetUrl,
+                                entry.cropInfo.isCropped
+                                  ? `Cropped ${entry.cropInfo.visiblePercent}%`
+                                  : null,
+                                true
+                              )
+                            }
+                          >
+                            <RefreshCw size={14} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="batch-list">
+                    {uniqueImages.map((u) => {
+                      const st = getBatchState(u.key);
+                      return (
+                        <div key={u.key} className="batch-row">
+                          <input
+                            type="checkbox"
+                            checked={st.selected}
+                            disabled={batchRunning}
+                            onChange={(e) =>
+                              setBatchStates((prev) => ({
+                                ...prev,
+                                [u.key]: { ...st, selected: e.target.checked },
                               }))
                             }
                           />
@@ -1043,7 +1359,7 @@ export const RestyleModal: React.FC<RestyleModalProps> = ({
                             className="icon-btn"
                             disabled={batchRunning || st.status === 'running'}
                             title="Generate / Retry just this image"
-                            onClick={() => runBatchOne(u, true)}
+                            onClick={() => runBatchEntry(u.key, async () => u.assetUrl, null, true)}
                           >
                             <RefreshCw size={14} />
                           </button>

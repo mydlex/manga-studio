@@ -45,11 +45,13 @@ import {
 } from './types';
 import * as api from './utils/api';
 import {
+  BBox,
   PAGE_LAYOUT_PRESETS,
   buildCustomGridPanels,
   findPanelAtPoint,
   getPanelBBox,
 } from './utils/geometry';
+import { computeCoverFitTransform } from './utils/panelCrop';
 import { BUBBLE_PRESETS } from './utils/bubbles';
 import { getManpuPreset } from './utils/manpu';
 import { SFX_STYLE_PRESETS } from './utils/sfx';
@@ -645,10 +647,11 @@ export const App: React.FC = () => {
   );
 
   const handleReplaceSingleImage = useCallback(
-    async (itemId: string, file: File) => {
+    async (itemId: string, file: File, fitRect?: BBox) => {
       if (!project) return;
       const uploaded = await api.uploadAsset(project.id, file);
       const dims = await loadImageDimensions(uploaded.url);
+      const fitPatch = fitRect ? computeCoverFitTransform(fitRect, dims.width, dims.height) : null;
       updateCurrentPage(
         (p) => ({
           ...p,
@@ -656,6 +659,7 @@ export const App: React.FC = () => {
             it.id === itemId && it.type === 'image'
               ? {
                   ...it,
+                  ...(fitPatch || {}),
                   assetUrl: uploaded.url,
                   assetFilename: uploaded.filename,
                   naturalWidth: dims.width,
@@ -669,6 +673,57 @@ export const App: React.FC = () => {
       setStatusMsg('Replaced panel image with restyled artwork');
     },
     [project, updateCurrentPage]
+  );
+
+  const handleReplaceSpecificItems = useCallback(
+    async (
+      replacements: Array<{ pageId: string; itemId: string; file: File; fitRect?: BBox }>
+    ) => {
+      if (!project || replacements.length === 0) return;
+      const swapByKey = new Map<
+        string,
+        {
+          url: string;
+          filename: string;
+          width: number;
+          height: number;
+          fitPatch: ReturnType<typeof computeCoverFitTransform> | null;
+        }
+      >();
+      for (const rep of replacements) {
+        const uploaded = await api.uploadAsset(project.id, rep.file);
+        const dims = await loadImageDimensions(uploaded.url);
+        swapByKey.set(`${rep.pageId}::${rep.itemId}`, {
+          url: uploaded.url,
+          filename: uploaded.filename,
+          width: dims.width,
+          height: dims.height,
+          fitPatch: rep.fitRect
+            ? computeCoverFitTransform(rep.fitRect, dims.width, dims.height)
+            : null,
+        });
+      }
+      updateAllPages((pages) =>
+        pages.map((pg) => ({
+          ...pg,
+          items: pg.items.map((it) => {
+            if (it.type !== 'image') return it;
+            const next = swapByKey.get(`${pg.id}::${it.id}`);
+            if (!next) return it;
+            return {
+              ...it,
+              ...(next.fitPatch || {}),
+              assetUrl: next.url,
+              assetFilename: next.filename,
+              naturalWidth: next.width,
+              naturalHeight: next.height,
+            };
+          }),
+        }))
+      );
+      setStatusMsg(`Restyled & replaced ${swapByKey.size} panel image(s) across project`);
+    },
+    [project, updateAllPages]
   );
 
   const handleReplaceAssetsEverywhere = useCallback(
@@ -1719,6 +1774,7 @@ export const App: React.FC = () => {
           initialItem={restyleTarget.item}
           onClose={() => setRestyleTarget({ open: false, item: null })}
           onReplaceSingleItem={handleReplaceSingleImage}
+          onReplaceSpecificItems={handleReplaceSpecificItems}
           onReplaceAssetEverywhere={handleReplaceAssetsEverywhere}
         />
       )}
