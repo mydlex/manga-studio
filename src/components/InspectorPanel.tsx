@@ -16,6 +16,7 @@ import {
   Lock,
   Maximize2,
   RotateCcw,
+  Sparkles,
   Trash2,
   Unlock,
   Upload,
@@ -57,6 +58,7 @@ interface InspectorPanelProps {
   onToggleLinkNeighborEdges: (v: boolean) => void;
   onOpenGlobalSettings: () => void;
   onRestoreImageAspect: (id: string) => void;
+  onOpenRestyleImage: (item: ImageItem) => void;
   textInputRef: React.RefObject<HTMLTextAreaElement>;
   onSelectItems: (ids: string[]) => void;
   onSelectPanel: (id: string | null) => void;
@@ -92,6 +94,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onToggleLinkNeighborEdges,
   onOpenGlobalSettings,
   onRestoreImageAspect,
+  onOpenRestyleImage,
   textInputRef,
   onSelectItems,
   onSelectPanel,
@@ -627,6 +630,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   onClick={() => onRestoreImageAspect(selectedItem.id)}
                 >
                   <RotateCcw size={13} /> Restore Original Aspect Ratio
+                </button>
+                <button
+                  className="btn-accent full-width"
+                  style={{ marginTop: 6 }}
+                  onClick={() => onOpenRestyleImage(selectedItem)}
+                >
+                  <Sparkles size={14} /> Restyle Art (Local SD)
                 </button>
                 {selectedItem.panelId && (
                   <div className="inline-row" style={{ marginTop: 8 }}>

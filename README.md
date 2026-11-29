@@ -57,6 +57,9 @@ Manga Studio is designed for creators who already prepare their backgrounds and 
 - **Global Defaults & Batch Override**: update panel border thickness/color or speech bubble font, size, line height, border width, padding, and roundness across the current page or **all pages at once**.
 - **Photoshop-style split right sidebar**: independent scrollable **Properties** (top) and **Page Layers** (bottom) with a draggable resize bar, collapsible panel folders, color-coded type badges (`IMG`, `BUB`, `TXT`, `SFX`, `MNP`), and auto-expand/scroll to the selected item.
 
+### Local Stable Diffusion Art-Style Restyler (A1111 / Forge)
+- Connect directly from your browser to a local **Automatic1111** or **Stable Diffusion WebUI Forge** instance (`--api --cors-allow-origins=*`) to restyle single panels or **batch-restyle every unique image across all pages** using consistent checkpoints, LoRAs (e.g., Scott Pilgrim / comic style), ControlNet lineart/canny pose locking, and fixed seeds—while keeping all panels, framing, speech bubbles, manpu, and SFX untouched.
+
 ### Batch Export, Backups & Password Lock
 - **300 DPI PNGs** (`2480 × 3508 px`) and **print-ready multi-page A4 PDF** export (single page, page range, or all pages—rendered client-side with all images and fonts embedded).
 - **1-Click `.manga.zip` Backup & Restore**: download any project as a single portable `.manga.zip` archive (packaging `project.json`, all `assets/`, and custom `fonts/` with zero base64 bloat) and import it back into any Manga Studio instance.

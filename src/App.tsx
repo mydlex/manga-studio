@@ -15,6 +15,7 @@ import {
   Save,
   Scissors,
   Settings2,
+  Sparkles,
   Square,
   Undo2,
 } from 'lucide-react';
@@ -59,6 +60,7 @@ import { ProjectModal } from './components/ProjectModal';
 import { ExportModal } from './components/ExportModal';
 import { BubbleOverrideFields, GlobalSettingsModal } from './components/GlobalSettingsModal';
 import { LockScreen } from './components/LockScreen';
+import { RestyleModal } from './components/RestyleModal';
 
 const MAX_HISTORY = 45;
 
@@ -110,6 +112,10 @@ export const App: React.FC = () => {
   const [showProjectsModal, setShowProjectsModal] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showGlobalSettingsModal, setShowGlobalSettingsModal] = useState(false);
+  const [restyleTarget, setRestyleTarget] = useState<{ open: boolean; item: ImageItem | null }>({
+    open: false,
+    item: null,
+  });
   const [linkNeighborEdges, setLinkNeighborEdges] = useState(true);
 
   const historyRef = useRef<Page[][]>([]);
@@ -636,6 +642,72 @@ export const App: React.FC = () => {
       setStatusMsg('Restored original image aspect ratio');
     },
     [updateCurrentPage]
+  );
+
+  const handleReplaceSingleImage = useCallback(
+    async (itemId: string, file: File) => {
+      if (!project) return;
+      const uploaded = await api.uploadAsset(project.id, file);
+      const dims = await loadImageDimensions(uploaded.url);
+      updateCurrentPage(
+        (p) => ({
+          ...p,
+          items: p.items.map((it) =>
+            it.id === itemId && it.type === 'image'
+              ? {
+                  ...it,
+                  assetUrl: uploaded.url,
+                  assetFilename: uploaded.filename,
+                  naturalWidth: dims.width,
+                  naturalHeight: dims.height,
+                }
+              : it
+          ),
+        }),
+        true
+      );
+      setStatusMsg('Replaced panel image with restyled artwork');
+    },
+    [project, updateCurrentPage]
+  );
+
+  const handleReplaceAssetsEverywhere = useCallback(
+    async (replacements: Array<{ oldAssetUrl: string; file: File }>) => {
+      if (!project || replacements.length === 0) return;
+      const swapMap = new Map<
+        string,
+        { url: string; filename: string; width: number; height: number }
+      >();
+      for (const rep of replacements) {
+        const uploaded = await api.uploadAsset(project.id, rep.file);
+        const dims = await loadImageDimensions(uploaded.url);
+        swapMap.set(rep.oldAssetUrl, {
+          url: uploaded.url,
+          filename: uploaded.filename,
+          width: dims.width,
+          height: dims.height,
+        });
+      }
+      updateAllPages((pages) =>
+        pages.map((pg) => ({
+          ...pg,
+          items: pg.items.map((it) => {
+            if (it.type !== 'image') return it;
+            const next = swapMap.get(it.assetUrl);
+            if (!next) return it;
+            return {
+              ...it,
+              assetUrl: next.url,
+              assetFilename: next.filename,
+              naturalWidth: next.width,
+              naturalHeight: next.height,
+            };
+          }),
+        }))
+      );
+      setStatusMsg(`Restyled & replaced ${swapMap.size} unique image(s) across project`);
+    },
+    [project, updateAllPages]
   );
 
   const handleBatchOverridePanels = useCallback(
@@ -1326,6 +1398,13 @@ export const App: React.FC = () => {
           >
             <Settings2 size={15} /> Defaults
           </button>
+          <button
+            className="btn-ghost"
+            onClick={() => setRestyleTarget({ open: true, item: null })}
+            title="Batch Restyle Comic Artwork via Local Stable Diffusion (A1111 / Forge)"
+          >
+            <Sparkles size={15} /> Restyle SD
+          </button>
         </div>
 
         <div className="top-right">
@@ -1536,6 +1615,7 @@ export const App: React.FC = () => {
           onToggleLinkNeighborEdges={setLinkNeighborEdges}
           onOpenGlobalSettings={() => setShowGlobalSettingsModal(true)}
           onRestoreImageAspect={handleRestoreImageAspect}
+          onOpenRestyleImage={(item) => setRestyleTarget({ open: true, item })}
           textInputRef={textInputRef}
           onSelectItems={setSelectedItemIds}
           onSelectPanel={(id) => {
@@ -1630,6 +1710,16 @@ export const App: React.FC = () => {
           onUpdateSettings={handleUpdateSettings}
           onBatchOverridePanels={handleBatchOverridePanels}
           onBatchOverrideBubbles={handleBatchOverrideBubbles}
+        />
+      )}
+
+      {restyleTarget.open && (
+        <RestyleModal
+          project={project}
+          initialItem={restyleTarget.item}
+          onClose={() => setRestyleTarget({ open: false, item: null })}
+          onReplaceSingleItem={handleReplaceSingleImage}
+          onReplaceAssetEverywhere={handleReplaceAssetsEverywhere}
         />
       )}
     </div>
