@@ -636,7 +636,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   style={{ marginTop: 6 }}
                   onClick={() => onOpenRestyleImage(selectedItem)}
                 >
-                  <Sparkles size={14} /> Restyle Art (Local SD)
+                  <Sparkles size={14} /> Restyle Art (Gemini / SD)
                 </button>
                 {selectedItem.panelId && (
                   <div className="inline-row" style={{ marginTop: 8 }}>

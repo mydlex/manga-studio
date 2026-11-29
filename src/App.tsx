@@ -1401,9 +1401,9 @@ export const App: React.FC = () => {
           <button
             className="btn-ghost"
             onClick={() => setRestyleTarget({ open: true, item: null })}
-            title="Batch Restyle Comic Artwork via Local Stable Diffusion (A1111 / Forge)"
+            title="Batch Restyle Comic Artwork via Gemini API or Local Stable Diffusion"
           >
-            <Sparkles size={15} /> Restyle SD
+            <Sparkles size={15} /> Restyle AI
           </button>
         </div>
 

@@ -57,8 +57,9 @@ Manga Studio is designed for creators who already prepare their backgrounds and 
 - **Global Defaults & Batch Override**: update panel border thickness/color or speech bubble font, size, line height, border width, padding, and roundness across the current page or **all pages at once**.
 - **Photoshop-style split right sidebar**: independent scrollable **Properties** (top) and **Page Layers** (bottom) with a draggable resize bar, collapsible panel folders, color-coded type badges (`IMG`, `BUB`, `TXT`, `SFX`, `MNP`), and auto-expand/scroll to the selected item.
 
-### Local Stable Diffusion Art-Style Restyler (A1111 / Forge)
-- Connect directly from your browser to a local **Automatic1111** or **Stable Diffusion WebUI Forge** instance (`--api --cors-allow-origins=*`) to restyle single panels or **batch-restyle every unique image across all pages** using consistent checkpoints, LoRAs (e.g., Scott Pilgrim / comic style), ControlNet lineart/canny pose locking, and fixed seeds—while keeping all panels, framing, speech bubbles, manpu, and SFX untouched.
+### AI Art-Style Restyler (Gemini API & Local Stable Diffusion)
+- **Gemini API Image Editing (`gemini-2.5-flash-image` / `gemini-3.1-flash-image`)**: Paste your Google AI Studio API key (kept locally in browser `localStorage`), pin 1–3 **Style Reference Images** so all pages share identical line weight & color palette, auto-match panel aspect ratios, and restyle single panels or **batch-restyle every unique image across all pages** with automatic rate-limit retry.
+- **Local Stable Diffusion (A1111 / Forge)**: Also supports connecting directly to a local Automatic1111/Forge instance (`--api --cors-allow-origins=*`) with checkpoint/LoRA pickers and ControlNet pose locking.
 
 ### Batch Export, Backups & Password Lock
 - **300 DPI PNGs** (`2480 × 3508 px`) and **print-ready multi-page A4 PDF** export (single page, page range, or all pages—rendered client-side with all images and fonts embedded).
